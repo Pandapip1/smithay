@@ -537,3 +537,154 @@ macro_rules! delegate_drm_syncobj {
         };
     };
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io,
+        os::fd::{AsFd, OwnedFd},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        },
+        time::Duration,
+    };
+
+    use calloop::EventLoop;
+
+    use super::{DrmSyncPoint, SyncBackend, SyncTimeline};
+    use crate::wayland::compositor::{Blocker, BlockerState};
+
+    const EVENT_WORD: [u8; 8] = 1u64.to_ne_bytes();
+
+    #[derive(Debug, Default)]
+    struct MockTimeline {
+        signalled: Mutex<u64>,
+        waiters: Mutex<Vec<(u64, Arc<OwnedFd>)>>,
+        invalidated: AtomicBool,
+    }
+
+    impl SyncTimeline for MockTimeline {
+        fn query_signalled_point(&self) -> io::Result<u64> {
+            Ok(*self.signalled.lock().unwrap())
+        }
+
+        fn signal(&self, point: u64) -> io::Result<()> {
+            let mut signalled = self.signalled.lock().unwrap();
+            *signalled = (*signalled).max(point);
+            for (waiting_for, fd) in self.waiters.lock().unwrap().iter() {
+                if *waiting_for <= *signalled {
+                    rustix::io::write(fd, &EVENT_WORD)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn wait(&self, point: u64, _timeout_nsec: i64) -> io::Result<()> {
+            if *self.signalled.lock().unwrap() >= point {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        }
+
+        fn eventfd(&self, point: u64) -> io::Result<Arc<OwnedFd>> {
+            let fd = Arc::new(rustix::event::eventfd(
+                0,
+                rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
+            )?);
+            if *self.signalled.lock().unwrap() >= point {
+                rustix::io::write(&fd, &EVENT_WORD)?;
+            }
+            self.waiters.lock().unwrap().push((point, fd.clone()));
+            Ok(fd)
+        }
+
+        fn export_sync_file(&self, point: u64) -> io::Result<OwnedFd> {
+            self.eventfd(point).and_then(|fd| Ok(fd.as_fd().try_clone_to_owned()?))
+        }
+
+        fn invalidate(&self) {
+            self.invalidated.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct MockBackend {
+        adopted: Mutex<usize>,
+    }
+
+    impl SyncBackend for MockBackend {
+        type Timeline = MockTimeline;
+
+        fn import_timeline(&self, _fd: OwnedFd) -> io::Result<Arc<MockTimeline>> {
+            Ok(Arc::new(MockTimeline::default()))
+        }
+
+        fn adopt_timeline(&self, _timeline: &MockTimeline) -> io::Result<()> {
+            *self.adopted.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_sync_point_signals_queries_and_waits_through_its_timeline() {
+        let timeline = Arc::new(MockTimeline::default());
+        let point = DrmSyncPoint::new(timeline.clone(), 3);
+        assert!(point.wait(0).is_err());
+        point.signal().unwrap();
+        assert_eq!(timeline.query_signalled_point().unwrap(), 3);
+        point.wait(0).unwrap();
+    }
+
+    #[test]
+    fn a_sync_point_exports_a_sync_file_from_its_timeline() {
+        let timeline = Arc::new(MockTimeline::default());
+        let point = DrmSyncPoint::new(timeline.clone(), 1);
+        timeline.signal(1).unwrap();
+        let file = point.export_sync_file().unwrap();
+        let mut word = [0u8; 8];
+        assert_eq!(rustix::io::read(&file, &mut word).unwrap(), word.len());
+    }
+
+    #[test]
+    fn the_blocker_releases_once_the_timeline_reaches_the_point() {
+        let timeline = Arc::new(MockTimeline::default());
+        let point = DrmSyncPoint::new(timeline.clone(), 2);
+        let (blocker, source) = point.generate_blocker().unwrap();
+        let mut event_loop: EventLoop<()> = EventLoop::try_new().unwrap();
+        event_loop
+            .handle()
+            .insert_source(source, |_, _, _| Ok(()))
+            .unwrap();
+        event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
+        assert_eq!(blocker.state(), BlockerState::Pending);
+        timeline.signal(2).unwrap();
+        event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
+        assert_eq!(blocker.state(), BlockerState::Released);
+    }
+
+    #[test]
+    fn points_on_the_same_timeline_compare_equal_and_others_do_not() {
+        let timeline = Arc::new(MockTimeline::default());
+        let other = Arc::new(MockTimeline::default());
+        assert_eq!(
+            DrmSyncPoint::new(timeline.clone(), 1).timeline_id(),
+            DrmSyncPoint::new(timeline, 9).timeline_id()
+        );
+        assert_ne!(
+            DrmSyncPoint::new(other, 1).timeline_id(),
+            DrmSyncPoint::new(Arc::new(MockTimeline::default()), 1).timeline_id()
+        );
+    }
+
+    #[test]
+    fn a_backend_imports_timelines_and_adopts_existing_ones() {
+        let backend = MockBackend::default();
+        let timeline = backend.import_timeline(rustix::event::eventfd(0, rustix::event::EventfdFlags::CLOEXEC).unwrap()).unwrap();
+        backend.adopt_timeline(&timeline).unwrap();
+        assert_eq!(*backend.adopted.lock().unwrap(), 1);
+        timeline.invalidate();
+        assert!(timeline.invalidated.load(Ordering::SeqCst));
+    }
+}
