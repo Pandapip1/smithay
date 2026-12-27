@@ -1,176 +1,77 @@
 use calloop::generic::Generic;
 use calloop::{EventSource, Interest, Mode, Poll, PostAction, Readiness, Token, TokenFactory};
-use drm::control::Device;
-use std::sync::{Mutex, Weak};
 use std::{
     io,
-    os::unix::io::{AsFd, BorrowedFd, OwnedFd},
+    os::unix::io::OwnedFd,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
 };
 
-use crate::backend::drm::{DrmDeviceFd, WeakDrmDeviceFd};
+use super::SyncTimeline;
+#[cfg(feature = "backend_drm")]
+use super::DrmTimeline;
 use crate::backend::renderer::sync::{Fence, Interrupted};
 use crate::wayland::compositor::{Blocker, BlockerState};
 
-#[derive(Debug)]
-pub(super) struct DrmTimelineInner {
-    timeline_fd: OwnedFd,
-    dev_ctx: Mutex<DrmTimelineDeviceSpecific>,
+/// Identity of a timeline, equal for points on the same timeline
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimelineId(usize);
+
+default_to_drm! {
+    /// Point on a timeline syncobj
+    #[derive(Debug)]
+    pub struct DrmSyncPoint<T: SyncTimeline> {
+        pub(super) timeline: Arc<T>,
+        pub(super) point: u64,
+    },
+    DrmTimeline
 }
 
-impl DrmTimelineInner {
-    pub(super) fn update_device(&self, device: &DrmDeviceFd) -> io::Result<()> {
-        let mut ctx = self.dev_ctx.lock().unwrap();
-        let mut new = DrmTimelineDeviceSpecific::import(self.timeline_fd.as_fd(), device)?;
-        for (point, eventfd) in ctx
-            .event_fds
-            .iter()
-            .flat_map(|(p, fd)| fd.upgrade().map(|fd| (p, fd)))
-        {
-            device.syncobj_eventfd(new.syncobj, *point, eventfd.as_fd(), false)?;
-            new.event_fds.push((*point, Arc::downgrade(&eventfd)));
-        }
-        *ctx = new;
-        Ok(())
-    }
-
-    pub(super) fn invalidate(&self) {
-        self.dev_ctx.lock().unwrap().invalidate()
-    }
-}
-
-#[derive(Debug)]
-struct DrmTimelineDeviceSpecific {
-    device: WeakDrmDeviceFd,
-    syncobj: drm::control::syncobj::Handle,
-    event_fds: Vec<(u64, Weak<OwnedFd>)>,
-}
-
-impl DrmTimelineDeviceSpecific {
-    fn import(fd: BorrowedFd<'_>, device: &DrmDeviceFd) -> io::Result<Self> {
-        let syncobj = device.fd_to_syncobj(fd, false)?;
-        Ok(DrmTimelineDeviceSpecific {
-            device: device.downgrade(),
-            syncobj,
-            event_fds: Vec::new(),
-        })
-    }
-
-    fn invalidate(&mut self) {
-        if let Some(device) = self.device.upgrade() {
-            let _ = device.destroy_syncobj(self.syncobj);
-        }
-        self.device = WeakDrmDeviceFd::new();
-        // trigger event fds
-        for eventfd in self.event_fds.drain(..).filter_map(|(_, x)| Weak::upgrade(&x)) {
-            let _ = rustix::io::write(&eventfd, &[1]);
+impl<T: SyncTimeline> Clone for DrmSyncPoint<T> {
+    fn clone(&self) -> Self {
+        Self {
+            timeline: self.timeline.clone(),
+            point: self.point,
         }
     }
 }
 
-/// DRM timeline syncobj
-#[derive(Clone, Debug)]
-pub struct DrmTimeline(pub(super) Arc<DrmTimelineInner>);
-
-impl PartialEq for DrmTimeline {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl DrmTimeline {
-    /// Import DRM timeline from file descriptor
-    pub fn new(device: &DrmDeviceFd, fd: OwnedFd) -> io::Result<Self> {
-        let dev_ctx = Mutex::new(DrmTimelineDeviceSpecific::import(fd.as_fd(), device)?);
-        Ok(Self(Arc::new(DrmTimelineInner {
-            timeline_fd: fd,
-            dev_ctx,
-        })))
+impl<T: SyncTimeline> DrmSyncPoint<T> {
+    /// Create the sync point `point` of `timeline`
+    pub fn new(timeline: Arc<T>, point: u64) -> Self {
+        Self { timeline, point }
     }
 
-    /// Query the last signalled timeline point
-    pub fn query_signalled_point(&self) -> io::Result<u64> {
-        let ctx = self.0.dev_ctx.lock().unwrap();
-        let device = ctx
-            .device
-            .upgrade()
-            .ok_or::<io::Error>(io::ErrorKind::InvalidInput.into())?;
-
-        let mut points = [0];
-        device.syncobj_timeline_query(&[ctx.syncobj], &mut points, false)?;
-        Ok(points[0])
+    /// The identity of the timeline this point is on
+    pub fn timeline_id(&self) -> TimelineId {
+        TimelineId(Arc::as_ptr(&self.timeline) as *const () as usize)
     }
-}
 
-/// Point on a DRM timeline syncobj
-#[derive(Clone, Debug)]
-pub struct DrmSyncPoint {
-    pub(super) timeline: DrmTimeline,
-    pub(super) point: u64,
-}
-
-impl DrmSyncPoint {
     /// Create an eventfd that will be signaled by the syncpoint
     pub fn eventfd(&self) -> io::Result<Arc<OwnedFd>> {
-        let fd = rustix::event::eventfd(
-            0,
-            rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
-        )?;
-        let mut ctx = self.timeline.0.dev_ctx.lock().unwrap();
-        ctx.device
-            .upgrade()
-            .ok_or::<io::Error>(io::ErrorKind::InvalidInput.into())?
-            .syncobj_eventfd(ctx.syncobj, self.point, fd.as_fd(), false)?;
-
-        let fd = Arc::new(fd);
-        ctx.event_fds.retain(|(_, fd)| fd.upgrade().is_some());
-        ctx.event_fds.push((self.point, Arc::downgrade(&fd)));
-        Ok(fd)
+        self.timeline.eventfd(self.point)
     }
 
     /// Signal the sync point.
     pub fn signal(&self) -> io::Result<()> {
-        let ctx = self.timeline.0.dev_ctx.lock().unwrap();
-        ctx.device
-            .upgrade()
-            .ok_or::<io::Error>(io::ErrorKind::InvalidInput.into())?
-            .syncobj_timeline_signal(&[ctx.syncobj], &[self.point])
+        self.timeline.signal(self.point)
     }
 
     /// Wait for sync point.
     pub fn wait(&self, timeout_nsec: i64) -> io::Result<()> {
-        let ctx = self.timeline.0.dev_ctx.lock().unwrap();
-        ctx.device
-            .upgrade()
-            .ok_or::<io::Error>(io::ErrorKind::InvalidInput.into())?
-            .syncobj_timeline_wait(&[ctx.syncobj], &[self.point], timeout_nsec, false, false, false)?;
-        Ok(())
+        self.timeline.wait(self.point, timeout_nsec)
     }
 
     /// Export DRM sync file for sync point.
     pub fn export_sync_file(&self) -> io::Result<OwnedFd> {
-        let ctx = self.timeline.0.dev_ctx.lock().unwrap();
-        let Some(device) = ctx.device.upgrade() else {
-            return Err(io::ErrorKind::InvalidInput.into());
-        };
-
-        let syncobj = device.create_syncobj(false)?;
-        if let Err(err) = device.syncobj_timeline_transfer(ctx.syncobj, syncobj, self.point, 0) {
-            let _ = device.destroy_syncobj(syncobj);
-            return Err(err);
-        };
-
-        let res = device.syncobj_to_fd(syncobj, true);
-        let _ = device.destroy_syncobj(syncobj);
-        res
+        self.timeline.export_sync_file(self.point)
     }
 
     /// Create an [`calloop::EventSource`] and [`Blocker`] for this sync point.
     ///
-    /// This will fail if `drmSyncobjEventfd` isn't supported by the device. See
+    /// This will fail if the backend cannot create a pollable file descriptor, for DRM see
     /// [`supports_syncobj_eventfd`](super::supports_syncobj_eventfd).
     pub fn generate_blocker(&self) -> io::Result<(DrmSyncPointBlocker, DrmSyncPointSource)> {
         let fd = self.eventfd()?;
@@ -186,7 +87,7 @@ impl DrmSyncPoint {
     }
 }
 
-impl Fence for DrmSyncPoint {
+impl<T: SyncTimeline> Fence for DrmSyncPoint<T> {
     fn is_signaled(&self) -> bool {
         self.timeline
             .query_signalled_point()

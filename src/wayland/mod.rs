@@ -56,7 +56,6 @@ pub mod cursor_shape;
 pub mod dmabuf;
 #[cfg(feature = "backend_drm")]
 pub mod drm_lease;
-#[cfg(feature = "backend_drm")]
 pub mod drm_syncobj;
 pub mod fifo;
 pub mod foreign_toplevel_list;
